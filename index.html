@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>ぷよぷよ風パズルゲーム</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* タッチデバイスでのデフォルトアクションを無効化 */
+        body { touch-action: none; background-color: #1a202c; color: #e2e8f0; font-family: sans-serif; }
+        #game-canvas { background-color: #2d3748; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        .btn { user-select: none; transition: transform 0.1s; }
+        .btn:active { transform: scale(0.95); }
+        .glass-panel { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); backdrop-filter: blur(4px); }
+    </style>
+</head>
+<body class="h-screen w-screen flex flex-col items-center justify-center overflow-hidden">
+
+    <!-- ヘッダー -->
+    <div class="mb-2 text-center">
+        <h1 class="text-2xl font-bold text-blue-400 drop-shadow-md">ぷよぷよ風パズル</h1>
+    </div>
+
+    <!-- ゲームエリア -->
+    <div class="flex flex-row gap-4 items-start">
+        
+        <!-- メインキャンバス -->
+        <div class="relative">
+            <canvas id="game-canvas" width="180" height="390"></canvas>
+            
+            <!-- ゲームオーバー/開始画面のオーバーレイ -->
+            <div id="overlay" class="absolute inset-0 bg-black bg-opacity-70 rounded-lg flex flex-col items-center justify-center hidden">
+                <h2 id="overlay-title" class="text-3xl font-bold text-red-500 mb-4 text-center">GAME OVER</h2>
+                <p id="overlay-score" class="text-xl mb-4 text-white">スコア: 0</p>
+                <button id="start-btn" class="bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-6 rounded-full shadow-lg border-2 border-blue-300">
+                    もう一度遊ぶ
+                </button>
+            </div>
+        </div>
+
+        <!-- サイドパネル（情報） -->
+        <div class="flex flex-col gap-4 w-28">
+            <!-- NEXT ぷよ -->
+            <div class="glass-panel p-2 rounded-lg flex flex-col items-center">
+                <span class="text-xs text-gray-400 mb-1">NEXT</span>
+                <canvas id="next-canvas" width="60" height="60"></canvas>
+            </div>
+
+            <!-- スコア表示 -->
+            <div class="glass-panel p-2 rounded-lg">
+                <span class="text-xs text-gray-400 block">SCORE</span>
+                <span id="score-display" class="text-lg font-bold text-yellow-400 block text-right">0</span>
+            </div>
+
+            <!-- 最大連鎖 -->
+            <div class="glass-panel p-2 rounded-lg">
+                <span class="text-xs text-gray-400 block">MAX CHAIN</span>
+                <span id="chain-display" class="text-lg font-bold text-green-400 block text-right">0</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- モバイル用コントロール（PCでも表示） -->
+    <div class="mt-6 grid grid-cols-3 gap-2 max-w-sm w-full px-4">
+        <button id="btn-rot-l" class="btn bg-purple-600 rounded-lg h-12 flex items-center justify-center font-bold text-xl">↺</button>
+        <button id="btn-up" class="btn bg-gray-600 rounded-lg h-12 flex items-center justify-center font-bold invisible">↑</button>
+        <button id="btn-rot-r" class="btn bg-purple-600 rounded-lg h-12 flex items-center justify-center font-bold text-xl">↻</button>
+        
+        <button id="btn-left" class="btn bg-blue-600 rounded-lg h-12 flex items-center justify-center font-bold text-xl">←</button>
+        <button id="btn-down" class="btn bg-blue-600 rounded-lg h-12 flex items-center justify-center font-bold text-xl">↓</button>
+        <button id="btn-right" class="btn bg-blue-600 rounded-lg h-12 flex items-center justify-center font-bold text-xl">→</button>
+    </div>
+
+    <!-- 操作説明 -->
+    <div class="mt-4 text-xs text-gray-400 text-center">
+        [ PC操作 ] 矢印キー: 移動 / Z, X: 回転
+    </div>
+
+<script>
+/**
+ * ゲームの定数と設定
+ */
+const COLS = 6;
+const ROWS = 13; // 0行目は画面外（スポーン位置）
+const CELL_SIZE = 30;
+// 色定義: 0:空, 1:赤, 2:緑, 3:青, 4:黄, 5:紫
+const COLORS = [null, '#FF4136', '#2ECC40', '#0074D9', '#FFDC00', '#B10DC9'];
+
+/**
+ * グローバル状態
+ */
+let board = [];
+let score = 0;
+let maxChain = 0;
+let gameState = 'START'; // START, PLAYING, RESOLVING, GAMEOVER
+let activePiece = null;
+let nextPiece = null;
+
+let dropCounter = 0;
+let dropInterval = 800; // 落下速度(ms)
+let lastTime = 0;
+let animationId = null;
+
+// キャンバスコンテキスト
+const canvas = document.getElementById('game-canvas');
+const ctx = canvas.getContext('2d');
+const nextCanvas = document.getElementById('next-canvas');
+const nextCtx = nextCanvas.getContext('2d');
+
+/**
+ * ユーティリティ: 指定ミリ秒待機する (アニメーション用)
+ */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/**
+ * ぷよを生成する
+ */
+function generatePiece() {
+    return {
+        x: 2, y: 1, // メインぷよの初期位置
+        color1: Math.floor(Math.random() * 5) + 1, // メインぷよの色
+        color2: Math.floor(Math.random() * 5) + 1, // サブぷよの色
+        rot: 0 // 0:上, 1:右, 2:下, 3:左 (サブぷよの位置)
+    };
+}
+
+/**
+ * ぷよの座標を取得する
+ */
+function getPieceCoords(x, y, rot) {
+    let subX = x, subY = y;
+    if (rot === 0) subY = y - 1;
+    if (rot === 1) subX = x + 1;
+    if (rot === 2) subY = y + 1;
+    if (rot === 3) subX = x - 1;
+    return [
+        {x: x, y: y, isMain: true}, 
+        {x: subX, y: subY, isMain: false}
+    ];
+}
+
+/**
+ * 指定位置が有効かどうか判定する（衝突判定）
+ */
+function isValidPos(x, y, rot) {
+    const coords = getPieceCoords(x, y, rot);
+    for (let c of coords) {
+        // 左右と下の壁
+        if (c.x < 0 || c.x >= COLS || c.y >= ROWS) return false;
+        // 上の壁（y<0）は許容するが、盤面内にブロックがあるかチェック
+        if (c.y >= 0 && board[c.y][c.x] !== 0) return false;
+    }
+    return true;
+}
+
+/**
+ * 盤面の初期化
+ */
+function initBoard() {
+    board = Array.from({length: ROWS}, () => Array(COLS).fill(0));
+}
+
+/**
+ * ゲーム開始処理
+ */
+function startGame() {
+    initBoard();
+    score = 0;
+    maxChain = 0;
+    dropInterval = 800;
+    updateUI();
+    document.getElementById('overlay').classList.add('hidden');
+    
+    activePiece = generatePiece();
+    nextPiece = generatePiece();
+    gameState = 'PLAYING';
+    
+    if (animationId) cancelAnimationFrame(animationId);
+    lastTime = performance.now();
+    update();
+}
+
+/**
+ * メインループ
+ */
+function update(time = 0) {
+    if (gameState !== 'PLAYING') {
+        if (gameState !== 'GAMEOVER') animationId = requestAnimationFrame(update);
+        return;
+    }
+
+    const deltaTime = time - lastTime;
+    lastTime = time;
+    dropCounter += deltaTime;
+
+    if (dropCounter > dropInterval) {
+        movePieceDown();
+        dropCounter = 0;
+    }
+
+    draw();
+    animationId = requestAnimationFrame(update);
+}
+
+/**
+ * 操作: 左右移動
+ */
+function movePiece(dir) {
+    if (gameState !== 'PLAYING') return;
+    if (isValidPos(activePiece.x + dir, activePiece.y, activePiece.rot)) {
+        activePiece.x += dir;
+        draw();
+    }
+}
+
+/**
+ * 操作: 下移動（ソフトドロップ）
+ */
+function movePieceDown() {
+    if (gameState !== 'PLAYING') return;
+    if (isValidPos(activePiece.x, activePiece.y + 1, activePiece.rot)) {
+        activePiece.y++;
+        dropCounter = 0;
+        draw();
+    } else {
+        lockPiece();
+    }
+}
+
+/**
+ * ハードドロップ（一気に下まで）
+ */
+function hardDrop() {
+    if (gameState !== 'PLAYING') return;
+    while (isValidPos(activePiece.x, activePiece.y + 1, activePiece.rot)) {
+        activePiece.y++;
+    }
+    lockPiece();
+}
+
+/**
+ * 操作: 回転
+ */
+function rotatePiece(dir) { // dir: 1 (右回り), -1 (左回り)
+    if (gameState !== 'PLAYING') return;
+    let newRot = (activePiece.rot + dir + 4) % 4;
+    
+    // 通常の回転
+    if (isValidPos(activePiece.x, activePiece.y, newRot)) {
+        activePiece.rot = newRot;
+    } 
+    // 壁蹴り (Wall Kick) - 左右の壁やブロックに当たった場合
+    else if (isValidPos(activePiece.x - 1, activePiece.y, newRot)) {
+        activePiece.x--;
+        activePiece.rot = newRot;
+    } else if (isValidPos(activePiece.x + 1, activePiece.y, newRot)) {
+        activePiece.x++;
+        activePiece.rot = newRot;
+    } 
+    // 下の床蹴り
+    else if (isValidPos(activePiece.x, activePiece.y - 1, newRot)) {
+        activePiece.y--;
+        activePiece.rot = newRot;
+    }
+    draw();
+}
+
+/**
+ * ピースを盤面に固定する
+ */
+function lockPiece() {
+    const coords = getPieceCoords(activePiece.x, activePiece.y, activePiece.rot);
+    for (let c of coords) {
+        if (c.y >= 0) {
+            board[c.y][c.x] = c.isMain ? activePiece.color1 : activePiece.color2;
+        }
+    }
+    
+    // 盤面処理（連鎖など）へ移行
+    resolveBoard();
+}
+
+/**
+ * 重力処理: 浮いているぷよを落とす
+ * @returns {boolean} 何か動いたかどうか
+ */
+function applyGravity() {
+    let moved = false;
+    // 下の行からチェックしていく
+    for (let c = 0; c < COLS; c++) {
+        for (let r = ROWS - 2; r >= 0; r--) {
+            if (board[r][c] > 0) {
+                let targetR = r;
+                // 下が空いている限り進む
+                while (targetR + 1 < ROWS && board[targetR + 1][c] === 0) {
+                    targetR++;
+                }
+                if (targetR !== r) {
+                    board[targetR][c] = board[r][c];
+                    board[r][c] = 0;
+                    moved = true;
+                }
+            }
+        }
+    }
+    return moved;
+}
+
+/**
+ * マッチング（4つ以上つながっているか）を探す
+ */
+function findMatches() {
+    let visited = Array.from({length: ROWS}, () => Array(COLS).fill(false));
+    let allMatches = [];
+
+    for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+            // 色があり、未訪問の場合
+            if (Math.abs(board[r][c]) > 0 && !visited[r][c]) {
+                let match = [];
+                let color = Math.abs(board[r][c]); // 点滅処理中はマイナスになるため絶対値
+                let q = [{r, c}];
+                visited[r][c] = true;
+
+                while(q.length > 0) {
+                    let curr = q.shift();
+                    match.push(curr);
+
+                    // 上下左右を確認
+                    const dirs = [[-1,0],[1,0],[0,-1],[0,1]];
+                    for (let [dr, dc] of dirs) {
+                        let nr = curr.r + dr, nc = curr.c + dc;
+                        if (nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS) {
+                            if (!visited[nr][nc] && Math.abs(board[nr][nc]) === color) {
+                                visited[nr][nc] = true;
+                                q.push({r: nr, c: nc});
+                            }
+                        }
+                    }
+                }
+                
+                // 4つ以上つながっていたら削除候補に追加
+                if (match.length >= 4) {
+                    allMatches.push(...match);
+                }
+            }
+        }
+    }
+    return allMatches;
+}
+
+/**
+ * 連鎖・消去の非同期処理
+ */
+async function resolveBoard() {
+    gameState = 'RESOLVING';
+    let currentChain = 0;
+
+    while (true) {
+        // 1. 重力で落とすアニメーション
+        let moved = true;
+        while(moved) {
+            moved = applyGravity();
+            if (moved) {
+                draw();
+                await sleep(100);
+            }
+        }
+
+        // 2. くっついたか判定
+        let matches = findMatches();
+        if (matches.length === 0) break; // 消えるものがなければ終了
+
+        currentChain++;
+        if (currentChain > maxChain) maxChain = currentChain;
+
+        // 3. 消えるぷよのフラッシュアニメーション
+        for (let i = 0; i < 4; i++) {
+            matches.forEach(m => {
+                if (board[m.r][m.c] !== 0) board[m.r][m.c] *= -1; // 正負を反転して点滅表現
+            });
+            draw();
+            await sleep(100);
+        }
+
+        // 全て正の値に戻す
+        matches.forEach(m => board[m.r][m.c] = Math.abs(board[m.r][m.c]));
+
+        // 4. スコア計算と削除
+        matches.forEach(m => board[m.r][m.c] = 0);
+        
+        // スコア計算 (基本10点 × 個数 × 連鎖ボーナス)
+        const chainMultiplier = Math.pow(2, currentChain - 1);
+        score += matches.length * 10 * chainMultiplier;
+        updateUI();
+        
+        draw();
+        await sleep(200);
+    }
+
+    // ゲームオーバー判定 (スポーン位置が塞がっているか)
+    if (board[1][2] > 0) {
+        gameState = 'GAMEOVER';
+        showGameOver();
+        return;
+    }
+
+    // 次のピースを生成
+    activePiece = nextPiece;
+    nextPiece = generatePiece();
+    
+    // 落下速度を少しずつ上げる
+    dropInterval = Math.max(200, 800 - Math.floor(score / 1000) * 50);
+    
+    gameState = 'PLAYING';
+    dropCounter = 0;
+}
+
+/**
+ * UIの更新
+ */
+function updateUI() {
+    document.getElementById('score-display').textContent = score;
+    document.getElementById('chain-display').textContent = maxChain;
+}
+
+/**
+ * ゲームオーバー画面の表示
+ */
+function showGameOver() {
+    const overlay = document.getElementById('overlay');
+    document.getElementById('overlay-title').textContent = "GAME OVER";
+    document.getElementById('overlay-score').textContent = `最終スコア: ${score}`;
+    overlay.classList.remove('hidden');
+}
+
+/**
+ * 描画: ぷよ単体
+ */
+function drawPuyo(ctx, x, y, colorCode, isGhost = false, isFlashing = false) {
+    const cx = x + CELL_SIZE / 2;
+    const cy = y + CELL_SIZE / 2;
+    const radius = CELL_SIZE / 2 - 2;
+
+    ctx.save();
+    
+    // 点滅時は白っぽく
+    ctx.fillStyle = isFlashing ? '#ffffff' : colorCode;
+    ctx.globalAlpha = isGhost ? 0.3 : 1.0;
+    
+    // 本体
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // 枠線
+    ctx.strokeStyle = "rgba(0,0,0,0.3)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // 目 (ハイライト/キャラクター感)
+    if (!isGhost && !isFlashing) {
+        ctx.fillStyle = "white";
+        ctx.beginPath(); ctx.arc(cx - radius*0.3, cy - radius*0.2, radius*0.3, 0, Math.PI*2); ctx.fill();
+        ctx.beginPath(); ctx.arc(cx + radius*0.3, cy - radius*0.2, radius*0.3, 0, Math.PI*2); ctx.fill();
+        
+        ctx.fillStyle = "black";
+        ctx.beginPath(); ctx.arc(cx - radius*0.3, cy - radius*0.2, radius*0.1, 0, Math.PI*2); ctx.fill();
+        ctx.beginPath(); ctx.arc(cx + radius*0.3, cy - radius*0.2, radius*0.1, 0, Math.PI*2); ctx.fill();
+    }
+
+    ctx.restore();
+}
+
+/**
+ * 全体の描画
+ */
+function draw() {
+    // 背景のクリア
+    ctx.fillStyle = '#2d3748';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // グリッド線の描画
+    ctx.strokeStyle = '#4a5568';
+    ctx.lineWidth = 1;
+    for (let c = 0; c <= COLS; c++) {
+        ctx.beginPath(); ctx.moveTo(c * CELL_SIZE, 0); ctx.lineTo(c * CELL_SIZE, ROWS * CELL_SIZE); ctx.stroke();
+    }
+    for (let r = 0; r <= ROWS; r++) {
+        ctx.beginPath(); ctx.moveTo(0, r * CELL_SIZE); ctx.lineTo(COLS * CELL_SIZE, r * CELL_SIZE); ctx.stroke();
+    }
+
+    // 盤面のぷよを描画
+    for (let r = 1; r < ROWS; r++) { // 0行目は描画しない
+        for (let c = 0; c < COLS; c++) {
+            const val = board[r][c];
+            if (val !== 0) {
+                const isFlashing = val < 0;
+                drawPuyo(ctx, c * CELL_SIZE, r * CELL_SIZE, COLORS[Math.abs(val)], false, isFlashing);
+            }
+        }
+    }
+
+    // 操作中のピースの描画
+    if (gameState === 'PLAYING' && activePiece) {
+        // ゴースト位置の計算
+        let ghostY = activePiece.y;
+        while (isValidPos(activePiece.x, ghostY + 1, activePiece.rot)) {
+            ghostY++;
+        }
+        
+        // ゴーストピースの描画
+        const ghostCoords = getPieceCoords(activePiece.x, ghostY, activePiece.rot);
+        for (let c of ghostCoords) {
+            if (c.y >= 1) { // 画面内のみ
+                drawPuyo(ctx, c.x * CELL_SIZE, c.y * CELL_SIZE, COLORS[c.isMain ? activePiece.color1 : activePiece.color2], true);
+            }
+        }
+
+        // アクティブピースの描画
+        const coords = getPieceCoords(activePiece.x, activePiece.y, activePiece.rot);
+        for (let c of coords) {
+            if (c.y >= 1) {
+                drawPuyo(ctx, c.x * CELL_SIZE, c.y * CELL_SIZE, COLORS[c.isMain ? activePiece.color1 : activePiece.color2]);
+            }
+        }
+    }
+
+    // NEXTピースの描画
+    nextCtx.clearRect(0, 0, nextCanvas.width, nextCanvas.height);
+    if (nextPiece) {
+        // 中央に描画するため少しオフセット
+        drawPuyo(nextCtx, 15, 30, COLORS[nextPiece.color1]); // メインは下
+        drawPuyo(nextCtx, 15, 0, COLORS[nextPiece.color2]);  // サブは上
+    }
+}
+
+/**
+ * 入力イベントリスナーの登録
+ */
+document.addEventListener('keydown', (e) => {
+    if (gameState !== 'PLAYING') return;
+    switch(e.key) {
+        case 'ArrowLeft': movePiece(-1); break;
+        case 'ArrowRight': movePiece(1); break;
+        case 'ArrowDown': movePieceDown(); break;
+        case 'ArrowUp': hardDrop(); break;
+        case 'z': case 'Z': rotatePiece(-1); break; // 左回転
+        case 'x': case 'X': rotatePiece(1); break;  // 右回転
+    }
+    // 矢印キーでのスクロールを防止
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        e.preventDefault();
+    }
+});
+
+// タッチボタンの登録
+const addTouch = (id, fn) => {
+    const btn = document.getElementById(id);
+    const handler = (e) => { e.preventDefault(); fn(); };
+    btn.addEventListener('touchstart', handler, {passive: false});
+    btn.addEventListener('mousedown', handler);
+};
+
+addTouch('btn-left', () => movePiece(-1));
+addTouch('btn-right', () => movePiece(1));
+addTouch('btn-down', () => movePieceDown());
+// addTouch('btn-up', () => hardDrop()); // 間違えやすいのでモバイルでは非表示にしています
+addTouch('btn-rot-l', () => rotatePiece(-1));
+addTouch('btn-rot-r', () => rotatePiece(1));
+
+// スタートボタン
+document.getElementById('start-btn').addEventListener('click', startGame);
+
+// 初期描画（タイトル画面表示）
+document.getElementById('overlay-title').textContent = "ぷよぷよ風パズル";
+document.getElementById('overlay-score').textContent = "操作: 矢印キー & Z/X";
+document.getElementById('overlay').classList.remove('hidden');
+
+</script>
+</body>
+</html>
